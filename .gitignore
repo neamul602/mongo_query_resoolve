@@ -1,0 +1,3 @@
+venv/
+mongodb_query.py
+mongodb_query_local.py
