@@ -1,224 +1,111 @@
----
-section: docs/testing/client-portal/e2e-scenarios/07-billing
-title: Billing Dashboard E2E Scenarios
-version: 1.0
-last_updated: 2026-07-29
-source_spec: docs/modules/client-portal/BILLING_DASHBOARD.md
----
+# How We Rate-Limit NID Requests
 
-# Billing Dashboard E2E Scenarios
-
-Scenarios for billing presentation and FastAPI proxy flows under `/admin/billing/`: dashboard, purchase, pay-due, accept, cancel, and payment-history.
-
-## Scope
-
-- In scope: portal as presentation/proxy; idempotency keys; graceful API failure UI; **absence** of portal billing RBAC / suspension helpers.
-- Out of scope: Asserting client-side role or suspension write blocks; payment gateway UI beyond redirect to `payment_session_url`; inactive legacy invoice/usage routes.
-
-## Scenario Overview
-
-| Scenario ID | Title | Priority | Status | Focus Area |
-|---|---|---|---|---|
-| `E2E-CP-BILL-001` | Billing Dashboard Display | P0 | Planned | Proxy dashboard + local supplements |
-| `E2E-CP-BILL-002` | Prepaid Purchase & Payment Session | P0 | Planned | Idempotency + redirect |
-| `E2E-CP-BILL-003` | Pay-Due Postpaid Invoice | P0 | Planned | Pay-due proxy |
-| `E2E-CP-BILL-004` | Accept & Cancel Subscription | P1 | Planned | Accept/cancel flows |
-| `E2E-CP-BILL-005` | Payment History Pagination | P1 | Planned | History list filters |
-| `E2E-CP-BILL-006` | Backend Failure Graceful Handling | P1 | Planned | 503/timeout UX |
-| `E2E-CP-BILL-007` | No Portal RBAC / Suspension Gate | P0 | Planned | Security baseline |
+**Focus: External eKYC flows** · Service: `rvl-one-id-backend` · 21 Aug 2026
 
 ---
 
-## Detailed Test Scenarios
+## The one-line answer
 
-### Scenario: E2E-CP-BILL-001 - Billing Dashboard Display
-
-#### Description
-Verifies `/admin/billing/dashboard/` resolves the signed-in user’s active provider, fetches authoritative dashboard/usage from FastAPI with the user’s OIDC bearer token, and renders subscription/wallet/usage/invoice context.
-
-#### Spec Reference
-- [`docs/modules/client-portal/BILLING_DASHBOARD.md`](../../../../modules/client-portal/BILLING_DASHBOARD.md)
-
-#### Priority / Status
-- Priority: P0
-- Status: Planned
-
-#### Preconditions
-1. Authenticated user mapped to an active provider.
-2. Mock FastAPI `.../api/v1/provider/subscription/` dashboard (and recent usage) payloads for prepaid and postpaid shapes.
-
-#### Test Steps
-1. Open `/admin/billing/dashboard/`.
-2. Inspect plan, billing type, lifecycle badge, credit/wallet cards, usage, invoice due messaging, payment-history link.
-3. Cover empty states: no subscription, no recent usage (“No recent usage events found.”).
-
-#### Expected Results
-- Bearer token attached to upstream calls; portal does not invent authoritative balances.
-- Unmanaged local tables only supplement display where documented.
-- Distinct UI states for pending acceptance, pending prepaid payment, active/paused/cancelled, etc.
-
-#### Test Data & Mocking Requirements
-- Mock subscription dashboard + usage JSON; valid encrypted OIDC token fixture.
+A user going through **external eKYC can call NID verification at most 3 times per minute and 10 times per hour**. To get a fresh set of those 10, they need a new OTP session — and OTP itself is capped at **10 sends per hour**. So the practical ceiling per person is roughly **100 NID calls/hour**, and in reality far lower.
 
 ---
 
-### Scenario: E2E-CP-BILL-002 - Prepaid Purchase & Payment Session
+## The flow, and where each limit sits
 
-#### Description
-Verifies purchase POST to `/admin/billing/purchase/` sends `{"idempotency_key": ...}`, proxies FastAPI `purchase`, and either returns to dashboard (free/zero) or redirects to `payment_session_url`.
+```
+   Partner system
+        │
+        │  ① POST /ekyc/create_session          ← OAuth2 client token
+        │     LIMIT: default only (~50/min)              [WEAK]
+        ▼
+   User lands on eKYC page
+        │
+        │  ② POST /otp/send-otp
+        │     LIMIT: 1 per minute, 10 per hour           [STRONG]
+        │            per (channel + contact + purpose)
+        ▼
+        │  ③ POST /otp/verify-otp
+        │     LIMIT: 4 wrong tries → 10 min block        [STRONG]
+        │     → on success, issues a session_id
+        ▼
+        │  ④ POST /nid/verify-nid  (session_id)
+        │     LIMIT: 3 per minute, 10 per hour           [STRONG]
+        │            per session_id
+        ▼
+   External RVL NID provider  ← the call that costs us money
+```
 
-#### Spec Reference
-- [`docs/modules/client-portal/BILLING_DASHBOARD.md`](../../../../modules/client-portal/BILLING_DASHBOARD.md)
-
-#### Priority / Status
-- Priority: P0
-- Status: Planned
-
-#### Preconditions
-1. Dashboard showing prepaid purchase/repurchase affordance.
-2. Mocks for free activation vs paid session URL; reject missing idempotency key.
-
-#### Test Steps
-1. POST purchase with idempotency key from embedded dashboard UI.
-2. POST without idempotency key.
-3. GET `/admin/billing/purchase/` and confirm redirect to dashboard (controls embedded on dashboard).
-
-#### Expected Results
-- Missing idempotency key rejected.
-- Free/zero-amount: back to dashboard with message.
-- Paid: redirect to backend-provided payment session URL.
-- CSRF required on POST.
-
----
-
-### Scenario: E2E-CP-BILL-003 - Pay-Due Postpaid Invoice
-
-#### Description
-Verifies `/admin/billing/pay-due/` displays outstanding invoice context and POSTs idempotent pay-due to FastAPI (auto-settle zero or redirect to DGePay session URL).
-
-#### Spec Reference
-- [`docs/modules/client-portal/BILLING_DASHBOARD.md`](../../../../modules/client-portal/BILLING_DASHBOARD.md)
-
-#### Priority / Status
-- Priority: P0
-- Status: Planned
-
-#### Preconditions
-1. Mock outstanding invoice dashboard/pay-due responses.
-
-#### Test Steps
-1. Open pay-due GET; confirm amount, dates, period, discount fields.
-2. POST with idempotency key for zero and non-zero cases.
-
-#### Expected Results
-- Zero amount settles without gateway; non-zero redirects to session URL.
-- Missing idempotency key rejected.
+**The important bit:** step ④ is counted **per `session_id`**, and a `session_id` only comes from step ③. So step ② (10 OTPs/hour) is what actually caps how many NID budgets one person can obtain.
 
 ---
 
-### Scenario: E2E-CP-BILL-004 - Accept & Cancel Subscription
+## The two limiters, plainly
 
-#### Description
-Verifies accept and cancel proxy POSTs; cancel GET hides confirmation and links to pay-due when an outstanding postpaid invoice is shown (POST itself does not independently re-enforce that GET-only check).
+We have **two separate rate limiters** running at the same time. They were built differently and behave differently — this is the main source of confusion.
 
-#### Spec Reference
-- [`docs/modules/client-portal/BILLING_DASHBOARD.md`](../../../../modules/client-portal/BILLING_DASHBOARD.md)
+| | **Global limiter** | **NID limiter** |
+|---|---|---|
+| Covers | Every endpoint | Only `/nid/verify-nid` |
+| Limit | ~50/min (set per environment) | **3/min + 10/hour** |
+| Counts by | Logged-in user's token | **OTP `session_id`**, or user token if logged in |
+| If no login token | **Does nothing at all** | Still works (uses `session_id`) |
+| Error message | "Rate limit exceeded" | "Max 3 requests per minute... try again in 45 seconds" |
 
-#### Priority / Status
-- Priority: P1
-- Status: Planned
-
-#### Preconditions
-1. Mocks for pending acceptance and cancellable assignment; invoice-due cancel GET case.
-
-#### Test Steps
-1. Complete `/admin/billing/accept/` review + empty JSON POST proxy.
-2. Open `/admin/billing/cancel/` with and without outstanding invoice UI.
-3. POST cancel when confirmation is available.
-
-#### Expected Results
-- Accept/cancel proxy to FastAPI; return to dashboard with messages on failure/success paths as implemented.
-- Invoice-due GET UX links to pay-due and hides confirmation.
+**Why this matters for external eKYC:** eKYC users are *not logged in* — they're registering. So the global limiter is effectively **switched off** for them, and the NID limiter is doing 100% of the work. Everything that protects the provider-facing call rests on that one limiter plus the OTP throttle upstream.
 
 ---
 
-### Scenario: E2E-CP-BILL-005 - Payment History Pagination
+## What's solid ✅
 
-#### Description
-Verifies `/admin/billing/payment-history/` pagination, page sizes `10|20|50`, optional `record_type` filter, and empty state.
-
-#### Spec Reference
-- [`docs/modules/client-portal/BILLING_DASHBOARD.md`](../../../../modules/client-portal/BILLING_DASHBOARD.md)
-
-#### Priority / Status
-- Priority: P1
-- Status: Planned
-
-#### Preconditions
-1. Mock multi-page payment-history API results.
-
-#### Test Steps
-1. Open history; change page size; navigate windowed links.
-2. Filter `record_type` with allowed values `prepaid_purchase` and `postpaid_invoice` (as implemented in `billing/views.py`); submit invalid page/size/type values.
-3. Request beyond last page.
-
-#### Expected Results
-- Invalid page → page 1; invalid size → default 10; beyond last → redirect to last valid page preserving query params.
-- Disallowed `record_type` values are rejected/ignored per view logic (do not use the outdated `postpaid_payment` label from older docs).
-- Empty state: “No payment records found.”
-- Print CSS removes navigation chrome (manual/Playwright check).
+- **The provider-facing call is well protected.** 3/min + 10/hour per session is tight, and it sits directly in front of the expensive external call.
+- **OTP is throttled hard upstream** (1/min, 10/hour), which caps how fast anyone can farm new sessions.
+- **Wrong-OTP lockout** (4 tries → 10-minute block) prevents brute-forcing into a session.
+- **Result caching** means repeat lookups of the same NID+DOB+name are served from cache for 12 hours instead of hitting the provider again.
 
 ---
 
-### Scenario: E2E-CP-BILL-006 - Backend Failure Graceful Handling
+## What's weak ⚠️
 
-#### Description
-Verifies FastAPI 503/timeouts become Django messages / empty or error UI rather than unhandled 500s.
+**1. If Redis goes down, NID rate limiting silently switches off.**
+The limiter is written to "fail open" — if it can't reach Redis, it logs an error and lets the request through. A Redis outage means unlimited NID calls to the provider. This is the highest-impact gap.
+→ *Recommend: alert on Redis health; consider failing closed on this specific endpoint.*
 
-#### Spec Reference
-- [`docs/modules/client-portal/BILLING_DASHBOARD.md`](../../../../modules/client-portal/BILLING_DASHBOARD.md)
+**2. No IP-based limiting anywhere in the chain.**
+Everything counts by identity (session / user / client). Someone with many phone numbers or email addresses can open many sessions in parallel from a single machine and multiply their budget. Nothing looks at where the traffic is coming from.
+→ *Recommend: add an IP-based limit as a backstop layer.*
 
-#### Priority / Status
-- Priority: P1
-- Status: Planned
+**3. `create_session` has no partner-specific limit.**
+The external partner entry point only gets the generic app-wide default. A misbehaving or compromised partner integration can open sessions at high volume; each session then carries its own NID budget.
+→ *Recommend: add a per-client limit for this endpoint in `limits.yaml`.*
 
-#### Preconditions
-1. Mock dashboard endpoint 503 or read timeout (>10s read / documented timeouts).
-
-#### Test Steps
-1. Open billing dashboard and history under failure mocks.
-
-#### Expected Results
-- Admin chrome still renders; user-visible warning/empty handling; no unhandled exception page.
+**4. A request with no `session_id` skips the NID limiter entirely.**
+The check exits early when `session_id` is missing. It's rejected a moment later by input validation, so it's not exploitable today — but the limiter is not the thing stopping it. This is already noted in our own docs as a known gap.
 
 ---
 
-### Scenario: E2E-CP-BILL-007 - No Portal RBAC / Suspension Gate
+## If someone asks "why did I get a 429?"
 
-#### Description
-Locks the **current security baseline**: billing views use login + active-provider resolution only. They do not call `check_permission()`, `check_tenant()`, or `is_provider_suspended()`. Any authenticated user resolved to an active provider can hit read and write billing routes; FastAPI must enforce ownership/lifecycle.
+Read the message text — it tells you which limiter fired:
 
-#### Spec Reference
-- [`docs/modules/client-portal/BILLING_DASHBOARD.md`](../../../../modules/client-portal/BILLING_DASHBOARD.md)
-- [`CLIENT_PORTAL_CONTEXT.md`](../../../../../CLIENT_PORTAL_CONTEXT.md)
+- **"Max 3 requests per minute per session. Try again in N seconds."** → NID limiter. Expected behaviour, user is retrying too fast.
+- **"Rate limit exceeded"** (generic) → global limiter. Only possible for logged-in users, not eKYC registrants.
+- **429 with `retry_after_seconds` / `hourly_limit_exceeded`** → OTP throttle, before NID is even reached.
 
-#### Priority / Status
-- Priority: P0
-- Status: Planned
+To inspect live counters in Redis:
+```
+rate_limit:nid:session:{session_id}:minute
+rate_limit:nid:session:{session_id}:hour
+throttle:{channel}:{contact}:{purpose}
+```
 
-#### Preconditions
-1. Authenticated non-privileged staff mapped to a provider with `is_active=True` (no billing-specific permission — none exists).
-2. Optional second case: provider `status=SUSPENDED` but `is_active=True` — `get_current_service_provider()` keys off `is_active`, not `status`.
+---
 
-#### Test Steps
-1. As low-privilege staff with resolvable provider, open dashboard and attempt purchase/pay-due/accept/cancel routes.
-2. Confirm portal does not apply a billing permission codename check and does not call `is_provider_suspended()`.
-3. With `is_active=False` (or no mapping), confirm provider resolution fails closed for billing views.
+## Where this lives in code
 
-#### Expected Results (current baseline)
-- Portal allows access when login + `get_current_service_provider()` succeed (`is_active` mapping).
-- `status=SUSPENDED` alone does **not** block billing in the portal layer.
-- Authorization/lifecycle rejection, if any, comes from FastAPI responses surfaced as messages — not from Django RBAC helpers.
-
-#### Desired Results (if product later adds portal gates)
-- Update this scenario’s expected results and add permission/suspension assertions.
+| File | What it does |
+|---|---|
+| `app/modules/nid/controller.py` | The 3/min + 10/hour NID limiter |
+| `app/utils/limiter.py` | Global limiter + how it picks its counting key |
+| `limits.yaml` | Per-endpoint overrides and exemptions |
+| `app/modules/otp/service.py` | OTP send throttle + attempt lockout |
+| `app/modules/ekyc/controller.py` | `create_session` — partner entry point |
